@@ -12,8 +12,8 @@
     },
     "ram": {
       "total_gb": "15.63",
-      "free_gb": "3.55",
-      "used_gb": "12.08"
+      "free_gb": "2.52",
+      "used_gb": "13.11"
     },
     "gpus": [
       "Intel(R) Iris(R) Xe Graphics",
@@ -23,10 +23,7 @@
     "model": "ASUS TUF Gaming F17 FX707ZC"
   },
   "browser_info": {
-    "selenium_available": true,
-    "hardwareConcurrency": 16,
-    "platform": "Win32",
-    "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/142.0.0.0 Safari/537.36"
+    "selenium_available": false
   },
-  "collected_at": "2025-11-17 18:54:06"
+  "collected_at": "2025-11-19 12:22:36"
 }

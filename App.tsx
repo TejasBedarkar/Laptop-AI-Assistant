@@ -1,10 +1,154 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { GoogleGenAI, LiveServerMessage, Modality } from '@google/genai';
+import * as tf from '@tensorflow/tfjs';
+import * as faceLandmarksDetection from '@tensorflow-models/face-landmarks-detection';
 import { AppState, LaptopSpecs, FullLaptopSpecs } from './types';
 import { GEMINI_MODEL, MOCK_SCAN_DURATION_MS, getBasicSystemInstruction } from './constants';
 import { base64ToUint8Array, createAudioBlob, decodeAudioData } from './services/audioUtils';
 import Visualizer from './components/Visualizer';
 import Dashboard from './components/Dashboard';
+
+// Type definitions for legacy API
+interface FacePrediction {
+  boundingBox: {
+    topLeft: [number, number];
+    bottomRight: [number, number];
+  };
+}
+
+class StareDetector {
+  private stareStartTime: number | null = null;
+  private stareThreshold = 3; // seconds
+  private isDetected = false;
+  private model: any = null; // Use 'any' for legacy API
+  private video: HTMLVideoElement | null = null;
+  private videoStream: MediaStream | null = null;
+  private detectionInterval: number | null = null;
+  private isDetectionActive = false;
+  private onStareDetected: () => void;
+  private onCountdownUpdate: (seconds: number) => void;
+
+  constructor(onStareDetected: () => void, onCountdownUpdate: (seconds: number) => void) {
+    this.onStareDetected = onStareDetected;
+    this.onCountdownUpdate = onCountdownUpdate;
+  }
+
+  async initialize() {
+    try {
+      await tf.setBackend('webgl');
+      
+      // Legacy API method - type assertion needed
+      const model = await (faceLandmarksDetection as any).load(
+        (faceLandmarksDetection as any).SupportedPackages.mediapipeFacemesh,
+        { maxFaces: 1 }
+      );
+      
+      this.model = model;
+
+      this.video = document.createElement('video');
+      this.video.width = 640;
+      this.video.height = 480;
+      this.video.autoplay = true;
+      this.video.playsInline = true;
+      this.video.muted = true;
+      this.video.style.display = 'none';
+
+      return true;
+    } catch (error) {
+      console.error('❌ StareDetector initialization error:', error);
+      return false;
+    }
+  }
+
+  async startDetection(stream: MediaStream) {
+    if (this.isDetectionActive) return;
+
+    try {
+      this.videoStream = stream;
+      this.video!.srcObject = stream;
+      await this.video!.play();
+
+      this.isDetectionActive = true;
+      console.log('👁️ Stare detection started. Look straight at the camera...');
+
+      this.detectionInterval = window.setInterval(async () => {
+        await this.detectStare();
+      }, 100);
+    } catch (error) {
+      console.error('❌ Error starting stare detection:', error);
+      this.cleanup();
+    }
+  }
+
+  private async detectStare() {
+    if (!this.isDetectionActive || !this.model || !this.video) return;
+
+    try {
+      // Legacy API method - type assertion needed
+      const predictions: FacePrediction[] = await this.model.estimateFaces({
+        input: this.video,
+        returnTensors: false,
+        flipHorizontal: false,
+        predictIrises: false
+      });
+
+      if (predictions.length > 0) {
+        const face = predictions[0];
+        const box = face.boundingBox;
+        const faceCenterX = (box.topLeft[0] + box.bottomRight[0]) / 2;
+        const frameCenterX = this.video.videoWidth / 2;
+        const offset = Math.abs(faceCenterX - frameCenterX);
+        const allowedOffset = (box.bottomRight[0] - box.topLeft[0]) * 0.30;
+
+        if (offset < allowedOffset) {
+          const now = Date.now();
+          if (this.stareStartTime === null) {
+            this.stareStartTime = now;
+            console.log('🎯 Face centered — Timer started...');
+          } else {
+            const duration = (now - this.stareStartTime) / 1000;
+            this.onCountdownUpdate(duration);
+            
+            if (duration >= this.stareThreshold && !this.isDetected) {
+              this.isDetected = true;
+              this.onStareDetected();
+              this.stopDetection();
+            }
+          }
+        } else {
+          if (this.stareStartTime !== null) {
+            console.log('↩️ Face moved — Timer Reset');
+            this.stareStartTime = null;
+            this.onCountdownUpdate(0);
+          }
+        }
+      } else {
+        if (this.stareStartTime !== null) {
+          console.log('❌ No face detected — Timer Reset');
+          this.stareStartTime = null;
+          this.onCountdownUpdate(0);
+        }
+      }
+    } catch (error) {
+      console.warn('⚠️ Stare detection error:', error);
+    }
+  }
+
+  stopDetection() {
+    this.cleanup();
+  }
+
+  private cleanup() {
+    this.isDetectionActive = false;
+    if (this.detectionInterval) {
+      clearInterval(this.detectionInterval);
+      this.detectionInterval = null;
+    }
+    this.stareStartTime = null;
+  }
+}
+
+// ... rest of your App.tsx component remains the same
 
 const App: React.FC = () => {
   const [appState, setAppState] = useState<AppState>(AppState.IDLE);
@@ -15,6 +159,11 @@ const App: React.FC = () => {
   const [isAiPanelOpen, setIsAiPanelOpen] = useState<boolean>(false);
   const [aiCaption, setAiCaption] = useState<string>("Click the microphone to ask about specs, price, battery, or weight");
   const [specsLoaded, setSpecsLoaded] = useState<boolean>(false);
+  
+  // Stare Detection State
+  const [stareDetected, setStareDetected] = useState<boolean>(false);
+  const [stareCountdown, setStareCountdown] = useState<number>(0);
+  const stareDetectorRef = useRef<StareDetector | null>(null);
 
   // Refs
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -26,6 +175,7 @@ const App: React.FC = () => {
   const outputAnalyserRef = useRef<AnalyserNode | null>(null);
   const sessionPromiseRef = useRef<Promise<any> | null>(null);
   const videoIntervalRef = useRef<number | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
 
   // Load laptop specs from JSON file
   const loadLaptopSpecs = async (): Promise<FullLaptopSpecs | null> => {
@@ -41,7 +191,6 @@ const App: React.FC = () => {
       
       setFullSpecs(data);
       
-      // Convert to LaptopSpecs format for dashboard
       const displaySpecs: LaptopSpecs = {
         modelName: data.specifications?.laptop_model || data.from_scan?.model || 'Unknown',
         os: data.specifications?.os || data.from_scan?.os || 'Unknown',
@@ -231,7 +380,6 @@ Remember: You are specifically the AI assistant for THIS ${specs.brand || ''} ${
     setAiCaption("Initializing secure connection...");
     
     try {
-      // CRITICAL: Load specs FIRST before anything else
       console.log('📡 Loading laptop specifications...');
       const loadedSpecs = await loadLaptopSpecs();
       
@@ -242,9 +390,30 @@ Remember: You are specifically the AI assistant for THIS ${specs.brand || ''} ${
       }
 
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+      mediaStreamRef.current = stream;
+      
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         videoRef.current.play();
+      }
+
+      // Initialize stare detector with the same stream
+      const stareDetector = new StareDetector(
+        () => {
+          console.log('✅ Stare detected! Centering your face for 3 seconds.');
+          setStareDetected(true);
+        },
+        (seconds) => setStareCountdown(seconds)
+      );
+      
+      stareDetectorRef.current = stareDetector;
+      const stareInitialized = await stareDetector.initialize();
+      
+      if (stareInitialized) {
+        // Start stare detection after a short delay
+        setTimeout(() => {
+          stareDetector.startDetection(stream);
+        }, 1000);
       }
 
       const audioCtxInput = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 16000 });
@@ -260,7 +429,6 @@ Remember: You are specifically the AI assistant for THIS ${specs.brand || ''} ${
       analyserOut.fftSize = 256;
       outputAnalyserRef.current = analyserOut;
 
-      // Create dynamic instruction from loaded specs
       const dynamicInstruction = createDynamicSystemInstruction(loadedSpecs);
       console.log('🤖 System instruction created with actual specs');
 
@@ -269,7 +437,7 @@ Remember: You are specifically the AI assistant for THIS ${specs.brand || ''} ${
         model: GEMINI_MODEL,
         config: {
           responseModalities: [Modality.AUDIO],
-          systemInstruction: dynamicInstruction, // ← DYNAMIC instruction with JSON data
+          systemInstruction: dynamicInstruction,
           speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } } },
         },
         callbacks: {
@@ -290,7 +458,6 @@ Remember: You are specifically the AI assistant for THIS ${specs.brand || ''} ${
             setAiCaption("Scanning hardware...");
             
             setTimeout(async () => {
-              // Use fallback only if specs weren't loaded
               if (!loadedSpecs && !specs) {
                 console.warn('⚠️ Using fallback browser detection');
                 const detectedSpecs = discoverHardware();
@@ -301,13 +468,12 @@ Remember: You are specifically the AI assistant for THIS ${specs.brand || ''} ${
               setIsAiPanelOpen(true);
               setAiCaption("Scan complete. AI is ready.");
 
-              // Trigger AI introduction
               sessionPromiseRef.current?.then((session) => {
                 console.log('🎤 Triggering AI introduction');
                 session.sendRealtimeInput({
                     content: {
                         parts: [{
-                            text: `SYSTEM SCAN COMPLETE. Begin your introduction now. Introduce the laptop using the specifications in your system instruction.`
+                        text: `SYSTEM SCAN COMPLETE. Begin your introduction now. Introduce the laptop using the specifications in your system instruction.`
                         }]
                     }
                 });
@@ -376,6 +542,21 @@ Remember: You are specifically the AI assistant for THIS ${specs.brand || ''} ${
       });
   };
 
+  // Cleanup on unmount
+  useEffect(() => {
+    return () => {
+      if (stareDetectorRef.current) {
+        stareDetectorRef.current.stopDetection();
+      }
+      if (videoIntervalRef.current) {
+        clearInterval(videoIntervalRef.current);
+      }
+      if (mediaStreamRef.current) {
+        mediaStreamRef.current.getTracks().forEach(track => track.stop());
+      }
+    };
+  }, []);
+
   return (
     <>
       {/* Background Elements */}
@@ -412,11 +593,24 @@ Remember: You are specifically the AI assistant for THIS ${specs.brand || ''} ${
                         <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/>
                     </svg>
                     Live Specifications
-                    {specsLoaded && <span style={{ marginLeft: '8px', color: '#4ade80' }}>✓ JSON Loaded</span>}
+                    {specsLoaded && <span style={{ marginLeft: '8px', color: '#4ade80' }}>✓ Specifications Loaded</span>}
+                    {stareDetected && <span style={{ marginLeft: '8px', color: '#60a5fa' }}>👁️ Stare Verified</span>}
                 </div>
             )}
             <h1>Device Dashboard</h1>
             <p>Real-time hardware specifications with intelligent voice assistant integration</p>
+            
+            {/* Stare Detection Status */}
+            {(appState === AppState.SCANNING || appState === AppState.DASHBOARD || appState === AppState.ACTIVE) && !stareDetected && (
+                <div style={{ marginTop: '16px', padding: '12px', background: 'rgba(0,0,0,0.3)', borderRadius: '8px', border: '1px solid rgba(255,255,255,0.1)' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        <div className="ai-status-dot" style={{ background: '#fbbf24', animation: 'pulse 1.5s infinite' }}></div>
+                        <span style={{ color: '#fbbf24', fontWeight: 'bold' }}>
+                            👁️ Center your face for verification: {stareCountdown.toFixed(1)}s / 3.0s
+                        </span>
+                    </div>
+                </div>
+            )}
         </section>
 
         {/* Start Screen */}
@@ -463,6 +657,7 @@ Remember: You are specifically the AI assistant for THIS ${specs.brand || ''} ${
                 <div className="spec-card glass text-center" style={{ animation: 'pulse 1.5s infinite' }}>
                     <h3>Scanning Hardware...</h3>
                     {specsLoaded && <p style={{ color: '#4ade80', marginTop: '8px' }}>✓ Specifications loaded from JSON</p>}
+                    {!stareDetected && <p style={{ color: '#fbbf24', marginTop: '8px' }}>⏳ Centering face... {stareCountdown.toFixed(1)}s</p>}
                 </div>
             </div>
         )}
@@ -565,7 +760,7 @@ Remember: You are specifically the AI assistant for THIS ${specs.brand || ''} ${
                         </button>
                         <button className="ai-btn" onClick={() => sendTextPrompt("Compare this laptop to similar models in the same price range.")}>
                             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
-                                <path d="M9 11H7v2h2v-2zm4 0h-2v2h2v-2zm4 0h-2v2h2v-2zm2-7h-1V2h-2v2H8V2H6v2H5c-1.11 0-1.99.9-1.99 2L3 20c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 16H5V9h14v11z"/>
+                                <path d="M9 11H7v2h2v-2zm4 0h-2V7h2v10zm4 0h-2v-4h2v4zm2-7h-1V2h-2v2H8V2H6v2H5c-1.11 0-1.99.9-1.99 2L3 20c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 16H5V9h14v11z"/>
                             </svg>
                             Compare
                         </button>

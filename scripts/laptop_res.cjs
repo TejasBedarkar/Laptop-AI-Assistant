@@ -139,12 +139,12 @@ async function main() {
     };
 
     fs.writeFileSync(
-        "laptop_full_specs.json",
+        "public/laptop_full_specs.json",
         JSON.stringify(output, null, 2),
         "utf-8"
     );
 
-    console.log("[OK] Saved → laptop_full_specs.json");
+    console.log("[OK] Saved → public/laptop_full_specs.json");
 }
 
 main();
